@@ -77,7 +77,7 @@ async function searchVectorDatabase(query, matchCount = 5, threshold = 0.50) {
         console.error("🔴 Vector Search Error: HF client or Supabase client not initialized.");
         return [];
     }
-    const controller = new AbortController();
+    const controller = new AbortController(); 
     const timeoutId = setTimeout(() => {
         console.warn(`⚠️ HF Embedding request timed out for query: "${query}"`);
         controller.abort();
@@ -210,7 +210,7 @@ ${userMessage}
                     { role: 'system', content: systemPrompt },
                     { role: 'user', content: userPrompt }
                 ],
-                model: 'llama-3.3-70b-versatile', // ‼️ V33.9 FIX: ใช้ 70b ที่ถูกต้อง
+                model: 'openai/gpt-oss-120b', // ‼️ V33.9 FIX: ใช้ 70b ที่ถูกต้อง
                 temperature: 0.0,
                 response_format: { type: "json_object" },
             },
@@ -327,7 +327,7 @@ async function callGroqLLM_RAG_V21_Synthesizer(userId, userMessage, retrievedDoc
         ];
         const chatCompletion = await groq.chat.completions.create({
             messages: messagesForGroq,
-            model: 'llama-3.3-70b-versatile',
+            model: 'openai/gpt-oss-120b',
             temperature: 0.1,
             max_tokens: 1024
         }, { signal: controller.signal });
