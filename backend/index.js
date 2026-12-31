@@ -69,7 +69,35 @@ async function getRecentChatHistory(roomId, limit = 3) {
     }
 }
 
-// --- 4. HELPER FUNCTION: Vector Search (V33.7 + Keyword Fallback) ---
+// --- 4. HELPER FUNCTION: Vector Search (Colab Embedding + Keyword Fallback) ---
+async function fetchEmbeddingFromService(query, signal) {
+    const baseUrl = process.env.EMBEDDING_SERVICE_URL;
+    if (!baseUrl) {
+        throw new Error('EMBEDDING_SERVICE_URL is not set');
+    }
+
+    const res = await fetch(`${baseUrl.replace(/\/+$/, '')}/embed`, {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            'ngrok-skip-browser-warning': 'true'
+        },
+        body: JSON.stringify({ text: query }),
+        signal
+    });
+
+    if (!res.ok) {
+        throw new Error(`Embedding service HTTP ${res.status}`);
+    }
+
+    const data = await res.json();
+    const vector = Array.isArray(data?.embedding) ? data.embedding : data;
+    if (!Array.isArray(vector) || vector.length !== EXPECTED_DIMENSION) {
+        throw new Error(`Invalid embedding dimension: ${vector?.length}`);
+    }
+    return vector;
+}
+
 async function fallbackKeywordSearch(query, matchCount = 5) {
     const cleaned = String(query || '').replace(/[?？!！.,()"]/g, ' ').trim();
     const tokens = cleaned
@@ -113,40 +141,42 @@ async function fallbackKeywordSearch(query, matchCount = 5) {
 }
 
 async function searchVectorDatabase(query, matchCount = 5, threshold = 0.50) {
-    console.log(`[VECTOR V13] HF Multi-Search (${embeddingModelName}) for: "${query}" (Count: ${matchCount}, Threshold: ${threshold})`);
+    console.log(`[VECTOR V13] Search (${embeddingModelName}) for: "${query}" (Count: ${matchCount}, Threshold: ${threshold})`);
     if (!supabase) {
         console.error("🔴 Vector Search Error: Supabase client not initialized.");
         return [];
     }
-    if (!hf) {
-        console.warn("⚠️ HF client not initialized, using keyword fallback.");
-        return await fallbackKeywordSearch(query, matchCount);
-    }
 
     const controller = new AbortController();
     const timeoutId = setTimeout(() => {
-        console.warn(`⚠️ HF Embedding request timed out for query: "${query}"`);
+        console.warn(`⚠️ Embedding request timed out for query: "${query}"`);
         controller.abort();
     }, 60000); // ‼️ V33.8 FIX: 60 วินาที
 
     try {
-        console.log(`[VECTOR V13] Creating embedding...`);
-        const embeddingResult = await hf.featureExtraction({ model: embeddingModelName, inputs: query }, { signal: controller.signal });
-        clearTimeout(timeoutId);
-
         let query_embedding = null;
-        if (Array.isArray(embeddingResult) && embeddingResult.length > 0 && Array.isArray(embeddingResult[0])) {
-            query_embedding = embeddingResult[0];
-        } else if (Array.isArray(embeddingResult)) {
-            query_embedding = embeddingResult;
-        }
-        if (!query_embedding || !Array.isArray(query_embedding)) {
-            console.error("🔴 HF Vector Search Error: Failed to create or extract embedding. Unexpected format:", JSON.stringify(embeddingResult));
+
+        if (process.env.EMBEDDING_SERVICE_URL) {
+            console.log(`[VECTOR] Using EMBEDDING_SERVICE_URL...`);
+            query_embedding = await fetchEmbeddingFromService(query, controller.signal);
+        } else if (hf) {
+            console.log(`[VECTOR V13] Creating embedding via HF...`);
+            const embeddingResult = await hf.featureExtraction({ model: embeddingModelName, inputs: query }, { signal: controller.signal });
+            if (Array.isArray(embeddingResult) && embeddingResult.length > 0 && Array.isArray(embeddingResult[0])) {
+                query_embedding = embeddingResult[0];
+            } else if (Array.isArray(embeddingResult)) {
+                query_embedding = embeddingResult;
+            }
+        } else {
+            clearTimeout(timeoutId);
+            console.warn("⚠️ No embedding provider available, using keyword fallback.");
             return await fallbackKeywordSearch(query, matchCount);
         }
 
-        if (query_embedding.length !== EXPECTED_DIMENSION) {
-            console.error(`🔴 HF Vector Search Error: Unexpected embedding dimension. Expected ${EXPECTED_DIMENSION}, Got ${query_embedding.length}.`);
+        clearTimeout(timeoutId);
+
+        if (!Array.isArray(query_embedding) || query_embedding.length !== EXPECTED_DIMENSION) {
+            console.error(`🔴 Vector Search Error: Invalid embedding dimension. Expected ${EXPECTED_DIMENSION}, Got ${query_embedding?.length}.`);
             return await fallbackKeywordSearch(query, matchCount);
         }
 
@@ -166,12 +196,7 @@ async function searchVectorDatabase(query, matchCount = 5, threshold = 0.50) {
         return await fallbackKeywordSearch(query, matchCount);
     } catch (e) {
         clearTimeout(timeoutId);
-        console.error("🔴 Error occurred during HF vector search:", e);
-        if (e.name === 'AbortError') {
-            console.error("   (Error name suggests it was a timeout or abort signal)");
-        } else {
-            console.error("   (Error was not an AbortError)");
-        }
+        console.error("🔴 Error occurred during vector search:", e);
         return await fallbackKeywordSearch(query, matchCount);
     }
 }
