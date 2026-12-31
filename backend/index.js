@@ -69,15 +69,61 @@ async function getRecentChatHistory(roomId, limit = 3) {
     }
 }
 
-// --- 4. HELPER FUNCTION: Vector Search (V33.7 FIX) ---
-// (Section นี้เหมือนเดิม V33.7 ไม่ต้องแก้)
-async function searchVectorDatabase(query, matchCount = 5, threshold = 0.50) {
-    console.log(`[VECTOR V13] HF Multi-Search (${embeddingModelName}) for: "${query}" (Count: ${matchCount}, Threshold: ${threshold})`);
-    if (!hf || !supabase) {
-        console.error("🔴 Vector Search Error: HF client or Supabase client not initialized.");
+// --- 4. HELPER FUNCTION: Vector Search (V33.7 + Keyword Fallback) ---
+async function fallbackKeywordSearch(query, matchCount = 5) {
+    const cleaned = String(query || '').replace(/[?？!！.,()"]/g, ' ').trim();
+    const tokens = cleaned
+        .split(/\s+/)
+        .map(t => t.trim())
+        .filter(t => t.length >= 2)
+        .slice(0, 5);
+
+    const keywords = tokens.length > 0 ? tokens : [cleaned].filter(Boolean);
+    if (keywords.length === 0) return [];
+
+    const orFilters = keywords.map(k => `content.ilike.%${k}%`).join(',');
+    const { data, error } = await supabase
+        .from('university_vectors')
+        .select('content, metadata')
+        .or(orFilters)
+        .limit(matchCount * 2);
+
+    if (error || !Array.isArray(data) || data.length === 0) {
+        console.error('🔴 Fallback keyword search error:', error);
         return [];
     }
-    const controller = new AbortController(); 
+
+    const scored = data
+        .map(item => {
+            const text = String(item.content || '');
+            const hits = keywords.reduce((acc, k) => acc + (text.includes(k) ? 1 : 0), 0);
+            return {
+                content: item.content,
+                similarity: Math.min(0.49, 0.2 + hits * 0.05),
+                source: item.metadata?.source || 'เอกสารทั่วไป (fallback)',
+                _hits: hits
+            };
+        })
+        .sort((a, b) => b._hits - a._hits)
+        .slice(0, matchCount)
+        .map(({ _hits, ...rest }) => rest);
+
+    console.log(`[VECTOR FALLBACK] Found ${scored.length} doc(s) via keyword search.`);
+    return scored;
+}
+
+async function searchVectorDatabase(query, matchCount = 5, threshold = 0.50) {
+    console.log(`[VECTOR V13] HF Multi-Search (${embeddingModelName}) for: "${query}" (Count: ${matchCount}, Threshold: ${threshold})`);
+    if (!supabase) {
+        console.error("🔴 Vector Search Error: Supabase client not initialized.");
+        return [];
+    }
+    if (!hf) {
+        console.warn("⚠️ HF client not initialized, using keyword fallback.");
+        return await fallbackKeywordSearch(query, matchCount);
+    }
+
+    const controller = new AbortController();
     const timeoutId = setTimeout(() => {
         console.warn(`⚠️ HF Embedding request timed out for query: "${query}"`);
         controller.abort();
@@ -87,6 +133,7 @@ async function searchVectorDatabase(query, matchCount = 5, threshold = 0.50) {
         console.log(`[VECTOR V13] Creating embedding...`);
         const embeddingResult = await hf.featureExtraction({ model: embeddingModelName, inputs: query }, { signal: controller.signal });
         clearTimeout(timeoutId);
+
         let query_embedding = null;
         if (Array.isArray(embeddingResult) && embeddingResult.length > 0 && Array.isArray(embeddingResult[0])) {
             query_embedding = embeddingResult[0];
@@ -95,34 +142,37 @@ async function searchVectorDatabase(query, matchCount = 5, threshold = 0.50) {
         }
         if (!query_embedding || !Array.isArray(query_embedding)) {
             console.error("🔴 HF Vector Search Error: Failed to create or extract embedding. Unexpected format:", JSON.stringify(embeddingResult));
-            return [];
+            return await fallbackKeywordSearch(query, matchCount);
         }
 
         if (query_embedding.length !== EXPECTED_DIMENSION) {
             console.error(`🔴 HF Vector Search Error: Unexpected embedding dimension. Expected ${EXPECTED_DIMENSION}, Got ${query_embedding.length}.`);
-            return [];
+            return await fallbackKeywordSearch(query, matchCount);
         }
 
         console.log(`[VECTOR V13] Searching Supabase (Dim: ${query_embedding.length})...`);
         const { data, error } = await supabase.rpc('match_documents', { query_embedding, match_threshold: threshold, match_count: matchCount });
-        if (error) { console.error('🔴 Vector search RPC error:', error); return []; }
+        if (error) {
+            console.error('🔴 Vector search RPC error:', error);
+            return await fallbackKeywordSearch(query, matchCount);
+        }
 
         if (data && data.length > 0) {
             console.log(`[VECTOR V13] Found ${data.length} doc(s). Similarities: [${data.map(d => d.similarity.toFixed(3)).join(', ')}]`);
             return data.map(item => ({ content: item.content, similarity: item.similarity, source: item.metadata?.source || 'เอกสารทั่วไป' }));
-        } else { console.log('[VECTOR V13] No relevant docs found.'); return []; }
+        }
+
+        console.log('[VECTOR V13] No relevant docs found, trying keyword fallback.');
+        return await fallbackKeywordSearch(query, matchCount);
     } catch (e) {
         clearTimeout(timeoutId);
-        // --- ‼️‼️ V33.7 DEBUG LOG START ‼️‼️ ---
         console.error("🔴 Error occurred during HF vector search:", e);
-        // --- ‼️‼️ V33.7 DEBUG LOG END ‼️‼️ ---
-
         if (e.name === 'AbortError') {
             console.error("   (Error name suggests it was a timeout or abort signal)");
         } else {
             console.error("   (Error was not an AbortError)");
         }
-        return [];
+        return await fallbackKeywordSearch(query, matchCount);
     }
 }
 
